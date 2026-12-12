@@ -464,6 +464,100 @@ TEST_CASE(config_reload_uses_periodic_hash_after_a_missed_notification)
     fs::remove_all(unique_root, ec);
 }
 
+TEST_CASE(config_reload_ignores_writes_to_other_files_in_the_data_directory)
+{
+    namespace fs = std::filesystem;
+    const fs::path unique_root = MakeProfileRoot() / L"reload-ignores-neighbours";
+    const fs::path data_dir = unique_root / L"metasequoiaime";
+    const fs::path config_path = data_dir / L"config.toml";
+    std::error_code ec;
+    fs::remove_all(unique_root, ec);
+    fs::create_directories(data_dir, ec);
+    REQUIRE(!ec);
+
+    {
+        ScopedConfigLocation location(unique_root);
+        WriteText(config_path, "[input]\nschema = \"quanpin\"\n");
+        InitImeConfig();
+        // 初始化本身可能写过 config.toml，先把那次写入留下的通知消化掉再开始计数。
+        Sleep(20);
+        REQUIRE(!ReloadImeConfigIfChanged());
+
+        // 配置目录就是数据目录：打字时用户词库、统计库的 -wal 一直在写。
+        // 这些写入不能让轮询去整读 config.toml（#1689 的打字期变体）。
+        const auto hash_reads = ime_config_detail::ConfigHashReadsForTesting();
+        const auto load_reads = ime_config_detail::ConfigLoadReadsForTesting();
+        for (int round = 0; round < 20; ++round)
+        {
+            {
+                std::ofstream wal(data_dir / L"msime_user.db-wal", std::ios::binary | std::ios::app);
+                wal << "page " << round << '\n';
+            }
+            WriteText(data_dir / L"clipboard_history.json", "[" + std::to_string(round) + "]");
+            Sleep(5);
+            REQUIRE(!ReloadImeConfigIfChanged());
+        }
+        REQUIRE_EQ(ime_config_detail::ConfigHashReadsForTesting(), hash_reads);
+        REQUIRE_EQ(ime_config_detail::ConfigLoadReadsForTesting(), load_reads);
+
+        // 过滤只滤掉别的文件：config.toml 自己变了照样立刻捡起来。
+        WriteText(config_path, "[input]\nschema = \"shuangpin\"\n");
+        bool reloaded = false;
+        for (int attempt = 0; attempt < 200 && !reloaded; ++attempt)
+        {
+            reloaded = ReloadImeConfigIfChanged();
+            if (!reloaded)
+                Sleep(10);
+        }
+        REQUIRE(reloaded);
+        REQUIRE(GetConfiguredActiveInputScheme() == SchemeType::Shuangpin);
+    }
+    fs::remove_all(unique_root, ec);
+}
+
+TEST_CASE(config_reload_does_not_reread_a_broken_config_until_it_changes)
+{
+    namespace fs = std::filesystem;
+    const fs::path unique_root = MakeProfileRoot() / L"reload-broken-config";
+    const fs::path data_dir = unique_root / L"metasequoiaime";
+    const fs::path config_path = data_dir / L"config.toml";
+    std::error_code ec;
+    fs::remove_all(unique_root, ec);
+    fs::create_directories(data_dir, ec);
+    REQUIRE(!ec);
+
+    {
+        ScopedConfigLocation location(unique_root);
+        WriteText(config_path, "[input]\nschema = \"quanpin\"\n");
+        InitImeConfig();
+        REQUIRE(GetConfiguredActiveInputScheme() == SchemeType::Quanpin);
+
+        // 手改出语法错误：第一次轮询会读一遍并解析失败，之后文件不动就不该再读。
+        WriteText(config_path, "[input\nschema = \"shuangpin\"\n");
+        const auto load_reads = ime_config_detail::ConfigLoadReadsForTesting();
+        for (int round = 0; round < 10; ++round)
+        {
+            REQUIRE(!ReloadImeConfigIfChanged());
+            Sleep(5);
+        }
+        REQUIRE_EQ(ime_config_detail::ConfigLoadReadsForTesting(), load_reads + 1);
+        REQUIRE(GetConfiguredActiveInputScheme() == SchemeType::Quanpin);
+
+        // 修好之后照常生效。
+        WriteText(config_path, "[input]\nschema = \"shuangpin\"\n");
+        bool reloaded = false;
+        for (int attempt = 0; attempt < 200 && !reloaded; ++attempt)
+        {
+            reloaded = ReloadImeConfigIfChanged();
+            if (!reloaded)
+                Sleep(10);
+        }
+        REQUIRE(reloaded);
+        REQUIRE(GetConfiguredActiveInputScheme() == SchemeType::Shuangpin);
+    }
+    fs::remove_all(unique_root, ec);
+}
+
 TEST_CASE(config_reload_serializes_concurrent_pollers_during_replacement)
 {
     namespace fs = std::filesystem;

@@ -336,6 +336,10 @@ struct ConfigFileIdentity
     }
 };
 
+// 监视 config.toml 所在目录，但只关心 config.toml 本身。
+// 配置目录就是数据目录，打字时用户词库、统计库的 -wal、剪贴板历史都在这里持续写入；
+// 用 FindFirstChangeNotification 只能知道「目录里有东西变了」，每次都会触发一次整文件摘要，
+// 打字期间等于又回到了每 300ms 整读一遍。ReadDirectoryChangesW 带文件名，可以按名过滤。
 class ConfigChangeNotification
 {
   public:
@@ -344,34 +348,51 @@ class ConfigChangeNotification
         Close();
     }
 
-    void Watch(const std::filesystem::path &directory)
+    void Watch(const std::filesystem::path &file)
     {
-        if (handle_ != INVALID_HANDLE_VALUE && directory_ == directory)
+        if (directory_ != INVALID_HANDLE_VALUE && file_ == file)
             return;
         Close();
-        directory_ = directory;
-        handle_ = FindFirstChangeNotificationW(directory.c_str(), FALSE,
-                                               FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE |
-                                                   FILE_NOTIFY_CHANGE_SIZE);
+        file_ = file;
+        file_name_ = file.filename().wstring();
+        directory_ = CreateFileW(file.parent_path().c_str(), FILE_LIST_DIRECTORY,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+        if (directory_ == INVALID_HANDLE_VALUE)
+            return;
+        overlapped_ = {};
+        overlapped_.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!overlapped_.hEvent || !Arm())
+            Close();
     }
 
+    // 返回 true 表示 config.toml 可能变了；监视本身出错、或通知缓冲溢出丢了文件名时也返回 true，
+    // 交给调用方用内容摘要确认，宁可多算一次也不漏。监视建不起来时返回 false，靠 30 秒兜底。
     bool Poll()
     {
-        if (handle_ == INVALID_HANDLE_VALUE)
+        if (directory_ == INVALID_HANDLE_VALUE)
             return false;
-        const DWORD status = WaitForSingleObject(handle_, 0);
-        if (status == WAIT_OBJECT_0)
+        bool relevant = false;
+        // 积压的批次一次取完，避免打字期间无关通知排队，把 config.toml 的那条拖到后面的轮询。
+        for (int batch = 0; batch < 16; ++batch)
         {
-            if (!FindNextChangeNotification(handle_))
+            DWORD bytes = 0;
+            if (!GetOverlappedResult(directory_, &overlapped_, &bytes, FALSE))
+            {
+                if (GetLastError() == ERROR_IO_INCOMPLETE)
+                    return relevant;
                 WatchAgain();
-            return true;
+                return true;
+            }
+            // 0 字节表示系统缓冲溢出，具体改了哪些文件已经丢了。
+            relevant = relevant || bytes == 0 || MentionsWatchedFile(bytes);
+            if (!Arm())
+            {
+                WatchAgain();
+                return true;
+            }
         }
-        if (status == WAIT_FAILED)
-        {
-            WatchAgain();
-            return true;
-        }
-        return false;
+        return relevant;
     }
 
     void Stop()
@@ -380,23 +401,98 @@ class ConfigChangeNotification
     }
 
   private:
+    bool Arm()
+    {
+        ResetEvent(overlapped_.hEvent);
+        return ReadDirectoryChangesW(directory_, buffer_, sizeof(buffer_), FALSE,
+                                     FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE |
+                                         FILE_NOTIFY_CHANGE_SIZE,
+                                     nullptr, &overlapped_, nullptr) != FALSE;
+    }
+
+    bool MentionsWatchedFile(DWORD bytes) const
+    {
+        const unsigned char *cursor = buffer_;
+        const auto *end = cursor + (std::min)(static_cast<DWORD>(sizeof(buffer_)), bytes);
+        while (cursor + sizeof(FILE_NOTIFY_INFORMATION) <= end)
+        {
+            const auto *info = reinterpret_cast<const FILE_NOTIFY_INFORMATION *>(cursor);
+            const int length = static_cast<int>(info->FileNameLength / sizeof(wchar_t));
+            if (CompareStringOrdinal(info->FileName, length, file_name_.c_str(), static_cast<int>(file_name_.size()),
+                                     TRUE) == CSTR_EQUAL)
+                return true;
+            if (info->NextEntryOffset == 0)
+                break;
+            cursor += info->NextEntryOffset;
+        }
+        return false;
+    }
+
     void Close()
     {
-        if (handle_ != INVALID_HANDLE_VALUE)
-            FindCloseChangeNotification(handle_);
-        handle_ = INVALID_HANDLE_VALUE;
+        if (directory_ != INVALID_HANDLE_VALUE)
+        {
+            // 缓冲区和 OVERLAPPED 是成员，必须等挂起的读取真正结束再释放句柄。
+            if (overlapped_.hEvent && CancelIoEx(directory_, &overlapped_))
+            {
+                DWORD ignored = 0;
+                GetOverlappedResult(directory_, &overlapped_, &ignored, TRUE);
+            }
+            CloseHandle(directory_);
+        }
+        if (overlapped_.hEvent)
+            CloseHandle(overlapped_.hEvent);
+        directory_ = INVALID_HANDLE_VALUE;
+        overlapped_ = {};
     }
 
     void WatchAgain()
     {
-        const auto directory = directory_;
+        const auto file = file_;
         Close();
-        Watch(directory);
+        Watch(file);
     }
 
-    HANDLE handle_ = INVALID_HANDLE_VALUE;
-    std::filesystem::path directory_;
+    HANDLE directory_ = INVALID_HANDLE_VALUE;
+    OVERLAPPED overlapped_{};
+    std::filesystem::path file_;
+    std::wstring file_name_;
+    alignas(DWORD) unsigned char buffer_[8192]{};
 };
+
+std::optional<ConfigFileIdentity> ReadConfigFileIdentity(const std::filesystem::path &path)
+{
+    const HANDLE handle =
+        CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return std::nullopt;
+
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_BASIC_INFO basic{};
+    const bool valid = GetFileInformationByHandle(handle, &info);
+    // ChangeTime 在 FAT/exFAT 等文件系统上取不到，那时只用基本信息，摘要兜底。
+    const bool has_change_time = valid && GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic));
+    CloseHandle(handle);
+    if (!valid)
+        return std::nullopt;
+
+    return ConfigFileIdentity{info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+                              info.nFileSizeHigh,        info.nFileSizeLow,   info.ftCreationTime,
+                              info.ftLastWriteTime,      basic.ChangeTime,    has_change_time};
+}
+
+uint64_t HashText(const std::string &text)
+{
+    // FNV-1a：只为判断「内容有没有变」，不做安全用途。
+    uint64_t hash = 1469598103934665603ull;
+    for (const unsigned char byte : text)
+    {
+        hash ^= byte;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
 
 std::optional<ConfigFileIdentity> g_config_last_identity;
 std::optional<uint64_t> g_config_last_content_hash;
@@ -405,6 +501,10 @@ std::mutex g_config_reload_mutex;
 std::mutex g_config_state_mutex;
 constexpr auto kConfigHashCheckInterval = std::chrono::seconds(30);
 std::chrono::steady_clock::time_point g_next_config_hash_check;
+#ifdef MSIME_CONFIG_TEST_HOOKS
+std::atomic<uint64_t> g_config_hash_reads{0};
+std::atomic<uint64_t> g_config_load_reads{0};
+#endif
 // ai_providers.json 的修改时间。服务商注册表不在 config.toml 里，只看 config.toml 的修改时间会漏掉它的变化。
 std::optional<std::filesystem::file_time_type> g_provider_store_last_write_time;
 bool g_provider_store_seen = false;
@@ -507,54 +607,37 @@ template <typename Node> bool TomlFlexibleBool(const Node &node, bool fallback)
     }
     return fallback;
 }
+
+// 记下「这份内容」与「读它之前看到的文件身份」。身份必须在读内容之前取：
+// 外部编辑器（记事本等）不持有 ConfigFileLock，若它恰好在读和记之间写入，
+// 先取身份能保证下一次轮询看到身份变化并重载；反过来先读内容再取身份，
+// 记下的身份和摘要都会是新文件的，而内存里是旧配置，这次修改就永远漏掉了。
+void RememberConfigSnapshot(const std::optional<ConfigFileIdentity> &identity_before_read, const std::string &text)
+{
+    std::lock_guard lock(g_config_state_mutex);
+    g_config_change_notification.Watch(g_config_path);
+    g_config_last_identity = identity_before_read;
+    if (identity_before_read)
+        g_config_last_content_hash = HashText(text);
+    else
+        g_config_last_content_hash.reset();
+    g_next_config_hash_check = std::chrono::steady_clock::now() + kConfigHashCheckInterval;
+}
 } // namespace
 
 namespace ime_config_detail
 {
-std::optional<ConfigFileIdentity> ReadConfigFileIdentity(const std::filesystem::path &path)
-{
-    const HANDLE handle =
-        CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle == INVALID_HANDLE_VALUE)
-        return std::nullopt;
-
-    BY_HANDLE_FILE_INFORMATION info{};
-    FILE_BASIC_INFO basic{};
-    const bool valid = GetFileInformationByHandle(handle, &info);
-    const bool has_change_time = valid && GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic));
-    CloseHandle(handle);
-    if (!valid)
-        return std::nullopt;
-
-    return ConfigFileIdentity{info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
-                              info.nFileSizeHigh,        info.nFileSizeLow,   info.ftCreationTime,
-                              info.ftLastWriteTime,      basic.ChangeTime,    has_change_time};
-}
-
 uint64_t HashFileContents(const std::filesystem::path &path)
 {
-    // FNV-1a：只为判断「内容有没有变」，不做安全用途。ReadFileText 在文件缺失时返回空串。
-    const std::string text = ReadFileText(path);
-    uint64_t hash = 1469598103934665603ull;
-    for (const unsigned char byte : text)
-    {
-        hash ^= byte;
-        hash *= 1099511628211ull;
-    }
-    return hash;
+    // ReadFileText 在文件缺失时返回空串。
+    return HashText(ReadFileText(path));
 }
 
-void RememberConfigWriteTime()
+void RememberConfigWriteTime(const std::string &written_text)
 {
-    std::lock_guard lock(g_config_state_mutex);
-    g_config_change_notification.Watch(g_config_path.parent_path());
-    g_config_last_identity = ReadConfigFileIdentity(g_config_path);
-    if (g_config_last_identity)
-        g_config_last_content_hash = HashFileContents(g_config_path);
-    else
-        g_config_last_content_hash.reset();
-    g_next_config_hash_check = std::chrono::steady_clock::now() + kConfigHashCheckInterval;
+    // 写入方刚把 written_text 原子替换进去，直接用它算摘要，不必再整读一遍文件。
+    // 替换后到这里之间若有外部写入，身份会对上新文件而摘要对不上，由 30 秒的摘要复核捡回。
+    RememberConfigSnapshot(ReadConfigFileIdentity(g_config_path), written_text);
 }
 
 void RememberProviderStoreWriteTime()
@@ -574,6 +657,16 @@ void SimulateMissedConfigNotificationForTesting()
     g_config_last_identity = ReadConfigFileIdentity(g_config_path);
     g_next_config_hash_check = {};
 }
+
+uint64_t ConfigHashReadsForTesting()
+{
+    return g_config_hash_reads.load();
+}
+
+uint64_t ConfigLoadReadsForTesting()
+{
+    return g_config_load_reads.load();
+}
 #endif
 } // namespace ime_config_detail
 
@@ -584,15 +677,22 @@ bool LoadImeConfig()
     ConfigFileLock lock;
     if (!lock)
         return false;
+    std::optional<ConfigFileIdentity> identity_before_read;
+    std::string text;
     try
     {
         // Read via the wide path and parse the text. toml::parse_file(g_config_path.string()) would run the
         // path through the ANSI code page; on a non-ASCII (e.g. Chinese) config path that corrupts it, and on
         // a code page that cannot represent the characters path::string() throws, crashing the process.
+        // 先取文件身份再读内容，理由见 RememberConfigSnapshot。
+        identity_before_read = ReadConfigFileIdentity(g_config_path);
         std::ifstream input(g_config_path, std::ios::binary);
         if (!input)
             return false;
-        const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        text.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+#ifdef MSIME_CONFIG_TEST_HOOKS
+        g_config_load_reads.fetch_add(1);
+#endif
         auto tbl = toml::parse(text);
         RevealStoredCredentials(tbl);
 
@@ -1406,7 +1506,7 @@ bool LoadImeConfig()
             std::lock_guard<std::mutex> sync_lock(g_sync_mutex);
             g_sync = std::move(sync);
         }
-        RememberConfigWriteTime();
+        RememberConfigSnapshot(identity_before_read, text);
         return true;
     }
     catch (const toml::parse_error &)
@@ -1414,6 +1514,9 @@ bool LoadImeConfig()
 #ifdef FANY_DEBUG
         (void)0;
 #endif
+        // 记下这份解析失败的内容，等文件再变时才重试；否则手改出语法错误后，
+        // 每次轮询都会因为身份不一致而整读并解析一遍。
+        RememberConfigSnapshot(identity_before_read, text);
         return false;
     }
 }
@@ -1577,20 +1680,28 @@ void InitImeConfig()
 
 bool ReloadImeConfigIfChanged()
 {
+    // 候选窗的 300ms 定时器、统计管道线程、语音浮层等多个线程都会调用这里，串行化避免同一次变更重载两遍。
     std::lock_guard reload_lock(g_config_reload_mutex);
     bool config_changed = false;
     bool store_changed = false;
     {
         std::lock_guard state_lock(g_config_state_mutex);
-        const bool directory_changed = g_config_change_notification.Poll();
+        // 每次轮询只看文件身份（卷、文件索引、大小、创建/修改/变更时间），不读内容。
+        // 原子替换会换文件索引；就地写入即便把修改时间改回原值，NTFS 的 ChangeTime 也会变。
+        const bool config_notified = g_config_change_notification.Poll();
         const auto identity = ReadConfigFileIdentity(g_config_path);
         config_changed = identity && (!g_config_last_identity || !(*identity == *g_config_last_identity));
         const auto now = std::chrono::steady_clock::now();
-        if (!config_changed && (directory_changed || now >= g_next_config_hash_check))
+        if (!config_changed && (config_notified || now >= g_next_config_hash_check))
         {
-            // The timer catches changes when a directory notification is lost.
+            // 身份没变时，只在收到 config.toml 的变更通知、或到了 30 秒复核点时才整读算摘要：
+            // 前者覆盖取不到 ChangeTime 的文件系统，后者兜住丢失的通知。
+            // 不能每次轮询都算摘要，那会让空闲的 Server 每 300ms 整读一遍配置（#1689）。
             if (now >= g_next_config_hash_check)
                 g_next_config_hash_check = now + kConfigHashCheckInterval;
+#ifdef MSIME_CONFIG_TEST_HOOKS
+            g_config_hash_reads.fetch_add(1);
+#endif
             config_changed =
                 g_config_last_content_hash && HashFileContents(g_config_path) != *g_config_last_content_hash;
         }
